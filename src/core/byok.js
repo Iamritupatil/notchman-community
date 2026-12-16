@@ -10,9 +10,14 @@
 //  - Voice: ElevenLabs with ELEVENLABS_API_KEY; without it, the free Kokoro
 //    voice that runs on this computer.
 
+const { setTimeout: delay } = require('node:timers/promises');
+
 const GROQ = 'https://api.groq.com/openai/v1';
-// Groq retired llama-3.3-70b-versatile; this is the model the Notchman server uses.
 const DEFAULT_MODEL = 'openai/gpt-oss-120b';
+const GROQ_FALLBACK_MODELS = ['openai/gpt-oss-20b'];
+const TRANSIENT_STATUSES = new Set([429, 500, 502, 503, 504]);
+const MODEL_UNAVAILABLE_CODES = new Set(['model_not_found', 'model_decommissioned', 'model_retired', 'model_deprecated']);
+const MAX_RETRIES = 2;
 const MAX_INPUT_CHARACTERS = 20_000;
 /** TL;DRs of texts up to this long (about 1,300 words); Notchman Pro takes long ones. */
 const MAX_TLDR_CHARACTERS = 8_000;
@@ -49,61 +54,137 @@ function wordLimit(text) {
   return Math.max(40, Math.min(120, Math.round(words / 3)));
 }
 
-/**
- * @param {{ keys: { get(name: string): string, has(name: string): boolean }, fetch?: typeof fetch }} options
- */
-function createClient({ keys, fetch: fetchImpl = fetch }) {
-  function llm() {
-    const custom = keys.get('LLM_BASE_URL');
-    const key = custom ? keys.get('LLM_API_KEY') : keys.get('GROQ_API_KEY');
-    return {
-      base: (custom || GROQ).replace(/\/+$/, ''),
-      key,
-      model: keys.get('LLM_MODEL') || (custom ? '' : DEFAULT_MODEL),
-      name: custom ? 'your AI provider' : 'Groq',
-      local: /^https?:\/\/(localhost|127\.0\.0\.1)/.test(custom),
-    };
-  }
+function modelList(value) {
+  return String(value || '').split(',').map((name) => name.trim()).filter(Boolean);
+}
 
-  async function complete(text, language = 'auto') {
+function resolveLlm(keys) {
+  const custom = (keys.get('LLM_BASE_URL') || '').trim();
+  const base = (custom || GROQ).replace(/\/+$/, '');
+  let url;
+  try { url = new URL(base); } catch { /* invalid setup */ }
+  const isGroq = url?.href === GROQ;
+  const local = ['http:', 'https:'].includes(url?.protocol)
+    && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const primary = modelList(keys.get('LLM_MODEL'));
+  return {
+    base,
+    key: custom ? keys.get('LLM_API_KEY') || (isGroq ? keys.get('GROQ_API_KEY') : '') : keys.get('GROQ_API_KEY'),
+    models: [...new Set([
+      ...(primary.length ? primary : isGroq ? [DEFAULT_MODEL] : []),
+      ...modelList(keys.get('LLM_FALLBACK_MODELS')),
+      ...(isGroq ? GROQ_FALLBACK_MODELS : []),
+    ])],
+    name: isGroq ? 'Groq' : 'your AI provider',
+    local,
+  };
+}
+
+function modelUnavailable(status, error) {
+  if (status !== 400 && status !== 404 && status !== 410) return false;
+  if (MODEL_UNAVAILABLE_CODES.has(error?.code) || MODEL_UNAVAILABLE_CODES.has(error?.type)) return true;
+  const message = typeof error === 'string' ? error : error?.message;
+  return typeof message === 'string'
+    && /\bmodel\b[^.!?\n]{0,180}\b(?:not found|does not exist|doesn't exist|no longer (?:supported|available)|retired|decommissioned)\b/i.test(message);
+}
+
+function failureFor(provider, status, data) {
+  const { name } = provider;
+  if (status === 401 || status === 403) return { status, reason: 'auth', message: name + ' turned down Notchman’s setup.' };
+  if (status === 413 || (status === 400 && data?.error?.code === 'context_length_exceeded')) {
+    return { status, reason: 'too_long', message: name + ' rejected the input as too long. Try a shorter selection.' };
+  }
+  if (status === 429) return { status, reason: 'rate_limit', message: name + '’s rate limit is reached. Try again in a minute.', retry: true };
+  if (modelUnavailable(status, data?.error)) return { status, reason: 'model_unavailable', message: name + ' no longer has the requested model available.', next: true };
+  if (!status) return { status, message: 'Couldn’t reach ' + name + '. Check your connection.', retry: true };
+  if (status < 400) return { status: 502, message: name + ' returned an empty answer. Try again.' };
+  return { status, message: name + ' returned HTTP ' + status + '.', retry: TRANSIENT_STATUSES.has(status) };
+}
+
+function attemptsError(failure, triedModels) {
+  const tried = triedModels.length ? ' Tried models: ' + triedModels.join(', ') + '.' : '';
+  const error = new ApiError(failure.message + tried + ' To check your settings or switch models, run: npm run setup', failure.status, failure.reason);
+  error.triedModels = triedModels;
+  return error;
+}
+
+function createClient({ keys, fetch: fetchImpl = fetch, wait = delay, random = Math.random }) {
+  const llm = () => resolveLlm(keys);
+
+  async function complete(text, language, signal) {
+    signal?.throwIfAborted();
     const provider = llm();
+    const tried = [];
     if (!provider.key && !provider.local) {
-      throw new ApiError('Notchman isn\'t set up yet. In its folder, run: npm run setup', 401);
+      throw attemptsError({ message: 'Notchman isn’t set up yet.', status: 401, reason: 'auth' }, tried);
     }
-    if (!provider.model) throw new ApiError('Notchman\'s AI service isn\'t fully set up. In its folder, run: npm run setup', 400);
-    let response;
-    try {
-      response = await fetchImpl(`${provider.base}/chat/completions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(provider.key ? { Authorization: `Bearer ${provider.key}` } : {}) },
-        body: JSON.stringify({
-          model: provider.model,
-          temperature: 0.3,
-          // gpt-oss thinks before it answers, and the thinking counts toward max_tokens.
-          ...(provider.model.startsWith('openai/gpt-oss') ? { reasoning_effort: 'low', max_tokens: 2000 } : { max_tokens: 700 }),
-          messages: [
-            { role: 'system', content: LANGUAGE_RULES[language] ? INSTRUCTIONS.replace('Use the language of the text.', LANGUAGE_RULES[language]) : INSTRUCTIONS },
-            { role: 'user', content: `Make a TL;DR of this in ${wordLimit(text)} words at most.\n\nTEXT:\n${text.slice(0, MAX_INPUT_CHARACTERS)}` },
-          ],
-        }),
-        signal: AbortSignal.timeout(45_000),
-      });
-    } catch {
-      throw new ApiError(`Couldn't reach ${provider.name}. Check your connection.`, 0);
+    if (!provider.models.length) {
+      throw attemptsError({ message: 'No TL;DR model is configured. Set LLM_MODEL.', status: 400 }, tried);
     }
-    const data = await response.json().catch(() => ({}));
-    if (response.status === 401 || response.status === 403) {
-      throw new ApiError(`${provider.name} turned down Notchman's setup. In its folder, run: npm run setup`, response.status);
+    const messages = [
+      { role: 'system', content: LANGUAGE_RULES[language] ? INSTRUCTIONS.replace('Use the language of the text.', LANGUAGE_RULES[language]) : INSTRUCTIONS },
+      { role: 'user', content: 'Make a TL;DR of this in ' + wordLimit(text) + ' words at most.\n\nTEXT:\n' + text.slice(0, MAX_INPUT_CHARACTERS) },
+    ];
+    let retries = 0;
+    let failure;
+    for (const model of provider.models) {
+      tried.push(model);
+      for (;;) {
+        signal?.throwIfAborted();
+        // Each attempt has its own deadline; caller cancellation also covers backoff.
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 45_000);
+        const abort = () => controller.abort(signal.reason);
+        signal?.addEventListener('abort', abort, { once: true });
+        let status = 0;
+        let data;
+        try {
+          const response = await fetchImpl(provider.base + '/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...(provider.key ? { Authorization: 'Bearer ' + provider.key } : {}) },
+            body: JSON.stringify({
+              model,
+              temperature: 0.3,
+              // Groq GPT-OSS counts reasoning tokens against the output budget.
+              ...(model.startsWith('openai/gpt-oss') ? { reasoning_effort: 'low', max_tokens: 2000 } : { max_tokens: 700 }),
+              messages,
+            }),
+            signal: controller.signal,
+          });
+          status = response.status;
+          try {
+            data = await response.json();
+          } catch (error) {
+            // Preserve HTTP errors even if a proxy responds with non-JSON.
+            if (response.ok && !(error instanceof SyntaxError)) status = 0;
+          }
+        } catch {
+          // Do not surface provider payloads, exceptions, or credentials.
+        } finally {
+          clearTimeout(timeout);
+          signal?.removeEventListener('abort', abort);
+        }
+        signal?.throwIfAborted();
+        const summary = data?.choices?.[0]?.message?.content;
+        if (status >= 200 && status < 300 && typeof summary === 'string' && summary.trim()) {
+          return { summary: summary.trim(), model: typeof data.model === 'string' && data.model.trim() ? data.model.trim() : model };
+        }
+        failure = failureFor(provider, status, data);
+        if (failure.retry && retries < MAX_RETRIES) {
+          const cap = 250 * (2 ** retries++);
+          try {
+            await wait(Math.floor(cap / 2 + random() * cap / 2), undefined, { signal });
+          } catch (error) {
+            signal?.throwIfAborted();
+            throw error;
+          }
+          continue;
+        }
+        if (failure.next || failure.retry) break;
+        throw attemptsError(failure, tried);
+      }
     }
-    if (response.status === 429) {
-      throw new ApiError(`${provider.name}'s rate limit is reached for now. Try again in a minute.`, 429);
-    }
-    if (!response.ok) {
-      throw new ApiError(data?.error?.message ? `${provider.name}: ${data.error.message}` : `${provider.name} returned ${response.status}.`, response.status);
-    }
-    const summary = data?.choices?.[0]?.message?.content?.trim();
-    if (!summary) throw new ApiError(`${provider.name} returned an empty answer. Try again.`, 502);
-    return summary;
+    throw attemptsError(failure, tried);
   }
 
   return {
@@ -112,7 +193,7 @@ function createClient({ keys, fetch: fetchImpl = fetch }) {
     /** True once a summary can be made (a key, or a local model). */
     ready: () => {
       const provider = llm();
-      return Boolean(provider.key || provider.local);
+      return Boolean(provider.models.length && (provider.key || provider.local));
     },
 
     /** True when the ElevenLabs voice can be used (otherwise the free computer voice reads). */
@@ -126,13 +207,13 @@ function createClient({ keys, fetch: fetchImpl = fetch }) {
       throw new ApiError('Notchman Pro is at notchman.app.', 400);
     },
 
-    /** @returns {Promise<string>} the spoken summary */
-    async tldr(text, language = 'auto') {
+    /** @returns {Promise<{summary: string, model: string}>} summary text and model metadata */
+    async tldr(text, language = 'auto', { signal } = {}) {
       if (text.length > MAX_TLDR_CHARACTERS) {
         throw new ApiError("That's over 8,000 characters, the limit in Notchman Community. "
           + 'Notchman Pro makes TL;DRs of long texts too, like reports and research papers.', 413, 'too_long');
       }
-      return complete(text, language);
+      return complete(text, language, signal);
     },
 
     /** @returns {Promise<Buffer>} MP3 audio of one piece (ElevenLabs). */
@@ -164,4 +245,4 @@ function createClient({ keys, fetch: fetchImpl = fetch }) {
   };
 }
 
-module.exports = { createClient, ApiError, wordLimit };
+module.exports = { createClient, ApiError, wordLimit, resolveLlm };

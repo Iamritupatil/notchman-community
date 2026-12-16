@@ -62,6 +62,29 @@ Then select or copy any text (or a link) and:
 
 A small player appears at the top of your screen with play/pause, ±15 seconds and speed. Notchman lives in the tray / menu bar.
 
+### TL;DR model order and recovery
+
+`LLM_MODEL` accepts one model ID or a comma-separated list in priority order.
+`LLM_FALLBACK_MODELS` appends more IDs. Whitespace, empty entries and
+duplicates are ignored. On Groq, the default primary is
+`openai/gpt-oss-120b` and the built-in last fallback is
+`openai/gpt-oss-20b`. Custom OpenAI-compatible endpoints only use the model
+IDs you configure; requests never switch providers.
+
+A retired or unknown model is skipped. Network failures and HTTP
+429, 500, 502, 503 and 504 get at most two retries across the TL;DR, with
+short exponential backoff and jitter. If the retries run out, the client may
+try the next configured model once. Invalid requests, auth errors and
+oversized inputs are not retried. Errors list the models tried and point to
+`npm run setup`. The result contains the selected model separately from the
+text, so the spoken summary stays unchanged.
+
+Setup and `npm start` check the provider’s `/models` list for configured
+IDs. An offline or unsupported model-list check warns and continues; it
+does not send a completion or any selected text. Keys stay in the terminal
+environment or local `.env`, not in the app.
+
+
 ## Your keys
 
 | Key | Needed? | What for |

@@ -23,7 +23,7 @@ function hash(value) {
 /**
  * @param {object} deps
  * @param {(url: URL) => Promise<{text, title, source, url}>} deps.resolve
- * @param {(text: string) => Promise<string | {summary: string, highlights?: string[]}>} deps.summarize
+ * @param {(text: string, options: {signal?: AbortSignal}) => Promise<string | {summary: string, model?: string, highlights?: string[]}>} deps.summarize
  * @param {Map<string, object>} [deps.cache] results by copied value + action
  * @param {() => string} [deps.variant] what else makes a TL;DR different (its language)
  */
@@ -34,7 +34,8 @@ function createPipeline({ resolve, summarize, cache = new Map(), variant = () =>
    * @param {(stage: string) => void} [onStage] 'fetching' | 'summarizing'
    * @returns {Promise<{action, title, source, original, spoken, pieces, fromCache, key}>}
    */
-  async function prepare(copied, action, onStage = () => {}, { source: sourceOverride } = {}) {
+  async function prepare(copied, action, onStage = () => {}, { source: sourceOverride, signal } = {}) {
+    signal?.throwIfAborted();
     if (!ACTIONS.has(action)) throw new Error(`Unknown action ${action}`);
     const input = classify(copied);
     if (input.kind === 'empty') throw new NothingToRead('Copy a message or link first, then press the shortcut.');
@@ -58,11 +59,15 @@ function createPipeline({ resolve, summarize, cache = new Map(), variant = () =>
       source = input.source || sourceOverride || 'Copied text';
     }
 
+    signal?.throwIfAborted();
     let spoken;
+    let model;
     let highlights = [];
     if (action === 'tldr') {
       onStage('summarizing');
-      const made = await summarize(clean(original));
+      const made = await summarize(clean(original), { signal });
+      signal?.throwIfAborted();
+      model = made?.model;
       spoken = clean(typeof made === 'string' ? made : made.summary);
       // The key points, for History (the Notchman server sends them; other summarizers may not).
       if (made && Array.isArray(made.highlights)) highlights = made.highlights.map((h) => String(h).trim()).filter(Boolean).slice(0, 10);
@@ -71,7 +76,7 @@ function createPipeline({ resolve, summarize, cache = new Map(), variant = () =>
     }
     if (!title) title = firstLine(original);
 
-    const result = { action, title, source, original, spoken, highlights, pieces: split(spoken), key, contentHash: hash(copied) };
+    const result = { action, title, source, original, spoken, highlights, ...(model ? { model } : {}), pieces: split(spoken), key, contentHash: hash(copied) };
     cache.set(key, result);
     if (cache.size > 50) cache.delete(cache.keys().next().value);
     return { ...result, fromCache: false };
