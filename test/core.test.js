@@ -330,3 +330,18 @@ test('Store and website versions: separate data, carried over once, and the webs
   assert.equal(storeVersionInstalled(root), true);
   assert.equal(storeVersionInstalled(undefined), false);
 });
+
+test('pipeline exposes the model separately and forwards summary cancellation', async () => {
+  const controller = new AbortController();
+  const pipeline = createPipeline({
+    summarize: async (_text, { signal }) => {
+      assert.equal(signal, controller.signal);
+      return { summary: 'Just the spoken summary.', model: 'fallback-model' };
+    },
+  });
+  const result = await pipeline.prepare('Some copied text with enough words to summarize.', 'tldr', undefined, { signal: controller.signal });
+  assert.equal(result.spoken, 'Just the spoken summary.');
+  assert.equal(result.model, 'fallback-model');
+  controller.abort();
+  await assert.rejects(pipeline.prepare('Some copied text with enough words to summarize.', 'tldr', undefined, { signal: controller.signal }), { name: 'AbortError' });
+});

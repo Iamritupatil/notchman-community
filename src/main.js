@@ -181,7 +181,7 @@ app.whenReady().then(() => {
   }
   pipeline = createPipeline({
     resolve: (url) => links.resolve(url, { render: renderPage }),
-    summarize: (text) => api.tldr(text, settings.get('tldrLanguage') || 'auto'),
+    summarize: (text, { signal }) => api.tldr(text, settings.get('tldrLanguage') || 'auto', { signal }),
     // A TL;DR in another language is another TL;DR.
     variant: () => settings.get('tldrLanguage') || 'auto',
   });
@@ -377,7 +377,9 @@ async function run(action, copiedOverride, { source, app: appHint, appIcon: icon
   analytics.track(action === 'read' ? 'read_selected' : 'tldr_selected');
   analytics.used();
   const id = ++sessionCounter;
-  session = { id, action, pieces: [], original: null };
+  session?.controller?.abort();
+  const controller = new AbortController();
+  session = { id, action, pieces: [], original: null, controller };
   showPill();
   sendState({ kind: 'working', id, action, status: 'Getting content…' });
   Promise.resolve(appIcon).then((icon) => {
@@ -396,7 +398,7 @@ async function run(action, copiedOverride, { source, app: appHint, appIcon: icon
         ? (url && links.isPostSource(links.sourceName(url)) ? 'Fetching post…' : 'Fetching page…')
         : 'Summarizing…';
       sendState({ kind: 'working', id, action, status });
-    }, { source });
+    }, { source, signal: controller.signal });
     if (id !== session?.id) return; // a newer press replaced this one
     const fromApp = sourceApp.appFromSource(prepared.source) || webApp;
     startPlayback(id, action, { ...prepared, app: fromApp, appIcon: await Promise.resolve(appIcon) });
@@ -406,7 +408,7 @@ async function run(action, copiedOverride, { source, app: appHint, appIcon: icon
   } catch (error) {
     if (id !== session?.id) return;
     buddyState({ busy: false, speaking: false });
-    if (error?.reason === 'too_long') {
+    if (error?.reason === 'too_long' && !error.triedModels?.length) {
       analytics.track('too_long');
       // Over the free length: short enough for the pill, with Upgrade next to
       // it once they've listened to something (never before).
@@ -421,6 +423,7 @@ async function run(action, copiedOverride, { source, app: appHint, appIcon: icon
 
 /** Stops whatever is playing or being made, and hides the pill (the pill stops its audio). */
 function stopPlayback() {
+  session?.controller?.abort();
   session = null;
   sendState({ kind: 'stop' });
   hidePill();
